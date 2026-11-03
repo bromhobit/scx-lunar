@@ -1,0 +1,41 @@
+# Reproducible build artifacts and caches
+build/
+build-*/
+target/
+node_modules/
+dist/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.o
+*.so
+*.a
+*.class
+*.log
+*.out
+*.tmp
+*.core
+core.*
+# Downloads, firmware dumps and large binary data
+*.bin
+*.rom
+*.cap
+*.elf
+*.iso
+*.img
+*.zip
+*.tar.gz
+*.tar.zst
+*.tgz
+*.7z
+# Credentials and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
