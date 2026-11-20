@@ -123,11 +123,15 @@ static __always_inline void claw_classify(struct task_struct *p, struct claw_tas
         return;
     __u32 tid = BPF_CORE_READ(p, pid);
     struct claw_qos_entry *entry = bpf_map_lookup_elem(&tid_qos, &tid);
+    struct claw_qos_entry *tid_entry = entry;
+    bool direct_match = false;
     bool matched = false;
     if (entry && entry->expires_ns > now && entry->qos_class <= LUNAR_BACKGROUND) {
         __u64 start_ticks = BPF_CORE_READ(p, start_boottime) / LUNAR_STARTTIME_TICK_NS;
-        if (start_ticks == entry->starttime_ticks)
+        if (start_ticks == entry->starttime_ticks) {
             matched = true;
+            direct_match = true;
+        }
     }
     if (!matched) {
         __u32 tgid = BPF_CORE_READ(p, tgid);
@@ -149,15 +153,18 @@ static __always_inline void claw_classify(struct task_struct *p, struct claw_tas
     if (matched && entry) {
         if (entry->qos_class == LUNAR_GAME) {
             tag_flags |= LUNAR_TASK_GAME;
-            if (entry->reserved & LUNAR_QOS_CRITICAL_GAME)
+            if (direct_match && (entry->reserved & LUNAR_QOS_CRITICAL_GAME))
                 tag_flags |= LUNAR_TASK_CRITICAL;
         } else if (entry->qos_class == LUNAR_INTERACTIVE) {
             tag_flags |= LUNAR_TASK_INTERACTIVE;
         }
     }
-    if (!(tag_flags & LUNAR_TASK_GAME) && (s->flags & LUNAR_TASK_GAME)) {
-        /* Preserve inherited game class for newborn threads during initial lifecycle */
-        tag_flags |= LUNAR_TASK_GAME;
+    if (!(tag_flags & LUNAR_TASK_GAME) && !tid_entry && (s->flags & LUNAR_TASK_GAME)) {
+        __u64 start_boottime = BPF_CORE_READ(p, start_boottime);
+        if (now > start_boottime && (now - start_boottime) < 500000000ULL) {
+            /* Preserve inherited game class for newborn threads during initial lifecycle */
+            tag_flags |= LUNAR_TASK_GAME;
+        }
     }
     if (!(tag_flags & LUNAR_TASK_GAME) && latency_system_group(p))
         tag_flags |= LUNAR_TASK_INTERACTIVE;
@@ -957,20 +964,21 @@ void BPF_PROG(claw_set_cpumask, struct task_struct *p, const struct cpumask *new
 SEC("struct_ops/claw_init_task")
 s32 BPF_PROG(claw_init_task, struct task_struct *p, struct scx_init_task_args *args)
 {
-    (void)args;
     struct claw_task initial = {
         .last_cpu = LUNAR_MAX_CPUS,
         .preferred_cluster = 2,
         .target_cpu = LUNAR_MAX_CPUS,
     };
-    struct task_struct *curr = bpf_get_current_task_btf();
-    if (curr) {
-        struct claw_task *cs = bpf_task_storage_get(&task_state, curr, 0, 0);
-        if (cs && (cs->flags & LUNAR_TASK_GAME)) {
-            initial.flags |= LUNAR_TASK_GAME;
-            initial.preferred_cluster = 0;
-            initial.inherited_crit = 256;
-            initial.lat_crit = 256;
+    if (args && BPF_CORE_READ(args, fork)) {
+        struct task_struct *curr = bpf_get_current_task_btf();
+        if (curr) {
+            struct claw_task *cs = bpf_task_storage_get(&task_state, curr, 0, 0);
+            if (cs && (cs->flags & LUNAR_TASK_GAME)) {
+                initial.flags |= LUNAR_TASK_GAME;
+                initial.preferred_cluster = 0;
+                initial.inherited_crit = 256;
+                initial.lat_crit = 256;
+            }
         }
     }
     return bpf_task_storage_get(&task_state, p, &initial, BPF_LOCAL_STORAGE_GET_F_CREATE) ? 0 : -12;
