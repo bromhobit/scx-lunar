@@ -361,10 +361,50 @@ static void test_compute_slice_and_effective_p(void) {{
     assert(effective_p_candidates(&cfg, &s, 0x0f) == 0x0f);
 }}
 
+static void test_offset_candidate_selection(void) {{
+    // Empty mask returns LUNAR_MAX_CPUS regardless of start
+    assert(pick_first_candidate_from_offset(0x00, 0) == LUNAR_MAX_CPUS);
+    assert(pick_first_candidate_from_offset(0x00, 3) == LUNAR_MAX_CPUS);
+
+    // Full P-mask 0x0f (CPUs 0,1,2,3): offset yields circular next core without bias
+    assert(pick_first_candidate_from_offset(0x0f, 0) == 0);
+    assert(pick_first_candidate_from_offset(0x0f, 1) == 1);
+    assert(pick_first_candidate_from_offset(0x0f, 2) == 2);
+    assert(pick_first_candidate_from_offset(0x0f, 3) == 3);
+
+    // Wraparound within mask: start at 4 with mask 0x0f wraps around to 0
+    assert(pick_first_candidate_from_offset(0x0f, 4) == 0);
+
+    // With CPU 0 busy (mask 0x0e = CPUs 1,2,3): starts cleanly at next candidate
+    assert(pick_first_candidate_from_offset(0x0e, 0) == 1);
+    assert(pick_first_candidate_from_offset(0x0e, 2) == 2);
+    assert(pick_first_candidate_from_offset(0x0e, 3) == 3);
+    assert(pick_first_candidate_from_offset(0x0e, 4) == 1);
+
+    // E-mask 0xf0 (CPUs 4,5,6,7): round-robin start
+    assert(pick_first_candidate_from_offset(0xf0, 4) == 4);
+    assert(pick_first_candidate_from_offset(0xf0, 5) == 5);
+    assert(pick_first_candidate_from_offset(0xf0, 6) == 6);
+    assert(pick_first_candidate_from_offset(0xf0, 7) == 7);
+    assert(pick_first_candidate_from_offset(0xf0, 0) == 4);
+
+    // Single core mask
+    assert(pick_first_candidate_from_offset(0x04, 0) == 2);
+    assert(pick_first_candidate_from_offset(0x04, 2) == 2);
+    assert(pick_first_candidate_from_offset(0x04, 5) == 2);
+
+    // first_cpu_in_mask is offset 0
+    assert(first_cpu_in_mask(0x0f) == 0);
+    assert(first_cpu_in_mask(0x0e) == 1);
+    assert(first_cpu_in_mask(0xf0) == 4);
+    assert(first_cpu_in_mask(0x00) == LUNAR_MAX_CPUS);
+}}
+
 int main(void) {{
     test_compute_lat_crit();
     test_pick_cluster_modes_and_hysteresis();
     test_compute_slice_and_effective_p();
+    test_offset_candidate_selection();
     puts("lunar3_policy_c_ubsan_ok");
     return 0;
 }}

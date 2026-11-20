@@ -123,18 +123,41 @@ static __always_inline void claw_classify(struct task_struct *p, struct claw_tas
         return;
     __u32 tid = BPF_CORE_READ(p, pid);
     struct claw_qos_entry *entry = bpf_map_lookup_elem(&tid_qos, &tid);
-    __u8 tag_flags = 0;
+    bool matched = false;
     if (entry && entry->expires_ns > now && entry->qos_class <= LUNAR_BACKGROUND) {
         __u64 start_ticks = BPF_CORE_READ(p, start_boottime) / LUNAR_STARTTIME_TICK_NS;
-        if (start_ticks == entry->starttime_ticks) {
-            if (entry->qos_class == LUNAR_GAME) {
-                tag_flags |= LUNAR_TASK_GAME;
-                if (entry->reserved & LUNAR_QOS_CRITICAL_GAME)
-                    tag_flags |= LUNAR_TASK_CRITICAL;
-            } else if (entry->qos_class == LUNAR_INTERACTIVE) {
-                tag_flags |= LUNAR_TASK_INTERACTIVE;
+        if (start_ticks == entry->starttime_ticks)
+            matched = true;
+    }
+    if (!matched) {
+        __u32 tgid = BPF_CORE_READ(p, tgid);
+        if (tgid != tid) {
+            struct claw_qos_entry *gentry = bpf_map_lookup_elem(&tid_qos, &tgid);
+            if (gentry && gentry->expires_ns > now && gentry->qos_class <= LUNAR_BACKGROUND) {
+                struct task_struct *leader = BPF_CORE_READ(p, group_leader);
+                if (leader) {
+                    __u64 leader_ticks = BPF_CORE_READ(leader, start_boottime) / LUNAR_STARTTIME_TICK_NS;
+                    if (leader_ticks == gentry->starttime_ticks) {
+                        entry = gentry;
+                        matched = true;
+                    }
+                }
             }
         }
+    }
+    __u8 tag_flags = 0;
+    if (matched && entry) {
+        if (entry->qos_class == LUNAR_GAME) {
+            tag_flags |= LUNAR_TASK_GAME;
+            if (entry->reserved & LUNAR_QOS_CRITICAL_GAME)
+                tag_flags |= LUNAR_TASK_CRITICAL;
+        } else if (entry->qos_class == LUNAR_INTERACTIVE) {
+            tag_flags |= LUNAR_TASK_INTERACTIVE;
+        }
+    }
+    if (!(tag_flags & LUNAR_TASK_GAME) && (s->flags & LUNAR_TASK_GAME)) {
+        /* Preserve inherited game class for newborn threads during initial lifecycle */
+        tag_flags |= LUNAR_TASK_GAME;
     }
     if (!(tag_flags & LUNAR_TASK_GAME) && latency_system_group(p))
         tag_flags |= LUNAR_TASK_INTERACTIVE;
@@ -335,6 +358,22 @@ static __always_inline __u64 effective_p_candidates(struct claw_config *cfg,
     return pset;
 }
 
+static __always_inline __u32 pick_first_candidate_from_offset(__u64 mask, __u32 start)
+{
+#pragma unroll
+    for (__u32 i = 0; i < LUNAR_MAX_CPUS; i++) {
+        __u32 cpu = (start + i) & (LUNAR_MAX_CPUS - 1);
+        if (mask & (1ULL << cpu))
+            return cpu;
+    }
+    return LUNAR_MAX_CPUS;
+}
+
+static __always_inline __u32 first_cpu_in_mask(__u64 mask)
+{
+    return pick_first_candidate_from_offset(mask, 0);
+}
+
 static __always_inline __u64 clamp_task_vtime(struct claw_task *s, __u32 cluster)
 {
     __u32 ckey = cluster;
@@ -351,16 +390,6 @@ static __always_inline __u64 clamp_task_vtime(struct claw_task *s, __u32 cluster
     return vtime;
 }
 
-static __always_inline __u32 first_cpu_in_mask(__u64 mask)
-{
-#pragma unroll
-    for (__u32 cpu = 0; cpu < LUNAR_MAX_CPUS; cpu++) {
-        if (mask & (1ULL << cpu))
-            return cpu;
-    }
-    return LUNAR_MAX_CPUS;
-}
-
 static __attribute__((noinline)) void kick_or_preempt_cluster(
         struct claw_config *cfg, struct claw_task *s,
         __u64 cand_mask, __u64 now)
@@ -374,8 +403,11 @@ static __attribute__((noinline)) void kick_or_preempt_cluster(
             bpf_cpumask_test_cpu(s->last_cpu, idle)) {
             idle_cpu = s->last_cpu;
         } else {
+            __u32 start = (s->last_cpu < LUNAR_MAX_CPUS) ?
+                          ((__u32)s->last_cpu + 1U) : bpf_get_smp_processor_id();
 #pragma unroll
-            for (__u32 cpu = 0; cpu < LUNAR_MAX_CPUS; cpu++) {
+            for (__u32 i = 0; i < LUNAR_MAX_CPUS; i++) {
+                __u32 cpu = (start + i) & (LUNAR_MAX_CPUS - 1);
                 if ((cand_mask & (1ULL << cpu)) && bpf_cpumask_test_cpu(cpu, idle)) {
                     idle_cpu = cpu;
                     break;
@@ -399,8 +431,11 @@ static __attribute__((noinline)) void kick_or_preempt_cluster(
 
     __u32 victim_cpu = LUNAR_MAX_CPUS;
     __u32 min_crit = ~0U;
+    __u32 vstart = (s->last_cpu < LUNAR_MAX_CPUS) ?
+                   ((__u32)s->last_cpu + 1U) : bpf_get_smp_processor_id();
 #pragma unroll
-    for (__u32 cpu = 0; cpu < LUNAR_MAX_CPUS; cpu++) {
+    for (__u32 i = 0; i < LUNAR_MAX_CPUS; i++) {
+        __u32 cpu = (vstart + i) & (LUNAR_MAX_CPUS - 1);
         if (!(cand_mask & (1ULL << cpu)))
             continue;
         struct claw_cpu_state *cst = claw_cpu_get(cpu);
@@ -442,8 +477,11 @@ static __always_inline __u32 pick_idle_cpu_from_mask(__u64 mask, s32 prev_cpu)
     __u32 idle_cand = LUNAR_MAX_CPUS;
     const struct cpumask *idle = scx_bpf_get_idle_cpumask();
     if (idle) {
+        __u32 start = (prev_cpu >= 0 && prev_cpu < LUNAR_MAX_CPUS) ?
+                      ((__u32)prev_cpu + 1U) : bpf_get_smp_processor_id();
 #pragma unroll
-        for (__u32 cpu = 0; cpu < LUNAR_MAX_CPUS; cpu++) {
+        for (__u32 i = 0; i < LUNAR_MAX_CPUS; i++) {
+            __u32 cpu = (start + i) & (LUNAR_MAX_CPUS - 1);
             if ((mask & (1ULL << cpu)) && bpf_cpumask_test_cpu(cpu, idle)) {
                 idle_cand = cpu;
                 break;
@@ -461,7 +499,6 @@ static __always_inline __u32 pick_idle_cpu_from_mask(__u64 mask, s32 prev_cpu)
 SEC("struct_ops/claw_select_cpu")
 s32 BPF_PROG(claw_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
-    (void)wake_flags;
     struct claw_config *cfg = claw_get_config();
     if (!cfg)
         return prev_cpu;
@@ -489,26 +526,34 @@ s32 BPF_PROG(claw_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flag
     if (!cand_mask)
         cand_mask = pset | eset;
 
-    __u32 chosen = pick_idle_cpu_from_mask(cand_mask, prev_cpu);
+    __u32 waker_cpu = bpf_get_smp_processor_id();
+    bool sync_wake = (wake_flags & SCX_WAKE_SYNC) != 0;
+    bool is_prio = (s->flags & (LUNAR_TASK_GAME | LUNAR_TASK_INTERACTIVE | LUNAR_TASK_CRITICAL)) != 0 ||
+                   s->inherited_crit >= 256;
+
+    s32 pref_cpu = prev_cpu;
+    if (sync_wake && is_prio && waker_cpu < LUNAR_MAX_CPUS && (cand_mask & (1ULL << waker_cpu)))
+        pref_cpu = (s32)waker_cpu;
+
+    __u32 chosen = pick_idle_cpu_from_mask(cand_mask, pref_cpu);
     if (chosen >= LUNAR_MAX_CPUS && cluster == 0 && cand_mask != pset)
-        chosen = pick_idle_cpu_from_mask(pset, prev_cpu);
+        chosen = pick_idle_cpu_from_mask(pset, pref_cpu);
     if (chosen >= LUNAR_MAX_CPUS && cluster == 0 && eset &&
         !(s->flags & LUNAR_TASK_CRITICAL) &&
         !(cfg->mode == LUNAR_GAMING_STRICT && (s->flags & LUNAR_TASK_GAME))) {
         __s32 p_q = scx_bpf_dsq_nr_queued(LUNAR_DSQ_P);
-        bool is_prio = (s->flags & (LUNAR_TASK_GAME | LUNAR_TASK_INTERACTIVE)) != 0;
         if ((!is_prio && (p_q >= 1 || cluster_all_busy(pset, now))) ||
             (is_prio && p_q >= 2 && cluster_all_busy(pset, now)))
-            chosen = pick_idle_cpu_from_mask(eset, prev_cpu);
+            chosen = pick_idle_cpu_from_mask(eset, pref_cpu);
     }
     if (chosen >= LUNAR_MAX_CPUS && cluster == 1 && pset) {
         __s32 e_q = scx_bpf_dsq_nr_queued(LUNAR_DSQ_E);
         if ((e_q >= 1 && !(cfg->flags & LUNAR_CFG_GAME_ACTIVE) && cfg->mode != LUNAR_BATTERY) ||
             e_q >= 2) {
             __u64 p_cand = effective_p_candidates(cfg, s, pset);
-            chosen = pick_idle_cpu_from_mask(p_cand, prev_cpu);
+            chosen = pick_idle_cpu_from_mask(p_cand, pref_cpu);
             if (chosen >= LUNAR_MAX_CPUS && p_cand != pset)
-                chosen = pick_idle_cpu_from_mask(pset, prev_cpu);
+                chosen = pick_idle_cpu_from_mask(pset, pref_cpu);
         }
     }
 
@@ -529,11 +574,18 @@ s32 BPF_PROG(claw_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flag
         return (s32)chosen;
     }
 
+    if (sync_wake && is_prio && waker_cpu < LUNAR_MAX_CPUS && (cand_mask & (1ULL << waker_cpu))) {
+        s->target_cpu = (__u8)waker_cpu;
+        return (s32)waker_cpu;
+    }
+
     if (prev_cpu >= 0 && prev_cpu < LUNAR_MAX_CPUS && (cand_mask & (1ULL << prev_cpu))) {
         s->target_cpu = (__u8)prev_cpu;
         return prev_cpu;
     }
-    __u32 fallback = first_cpu_in_mask(cand_mask);
+    __u32 fallback_start = (prev_cpu >= 0 && prev_cpu < LUNAR_MAX_CPUS) ?
+                           ((__u32)prev_cpu + 1U) : waker_cpu;
+    __u32 fallback = pick_first_candidate_from_offset(cand_mask, fallback_start);
     if (fallback < LUNAR_MAX_CPUS) {
         s->target_cpu = (__u8)fallback;
         return (s32)fallback;
@@ -911,6 +963,16 @@ s32 BPF_PROG(claw_init_task, struct task_struct *p, struct scx_init_task_args *a
         .preferred_cluster = 2,
         .target_cpu = LUNAR_MAX_CPUS,
     };
+    struct task_struct *curr = bpf_get_current_task_btf();
+    if (curr) {
+        struct claw_task *cs = bpf_task_storage_get(&task_state, curr, 0, 0);
+        if (cs && (cs->flags & LUNAR_TASK_GAME)) {
+            initial.flags |= LUNAR_TASK_GAME;
+            initial.preferred_cluster = 0;
+            initial.inherited_crit = 256;
+            initial.lat_crit = 256;
+        }
+    }
     return bpf_task_storage_get(&task_state, p, &initial, BPF_LOCAL_STORAGE_GET_F_CREATE) ? 0 : -12;
 }
 
