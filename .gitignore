@@ -39,3 +39,9 @@ core.*
 *.pfx
 credentials.json
 secrets.json
+
+# Local archives and machine-specific deployment scripts
+/scx_lunar_lavd_v24/
+/BACKLOG.md
+/scx_lunar_v3/install-and-verify-v31-xess.sh
+/scx_lunar_v3/rollback-to-v30.sh

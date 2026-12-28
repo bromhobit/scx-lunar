@@ -1,4 +1,8 @@
-# scx_lunar v3.0 (`scx-lunar` / `lunarctl`)
+# SCX Lunar 3.1 — build and controller reference
+
+[Project overview](../README.md) · [Architecture](../ARCHITECTURE.md)
+
+The BPF policy is at 3.1. The Rust controller remains at 3.0 and uses ABI 30.
 
 Experimental `sched_ext` BPF scheduler and Rust control plane (`lunarctl`, ABI v30) targeting Intel Lunar Lake (4P + 4LPE, `Claw 8 AI+ A2VM` profile: CPUs `0-3` P-cores `0x0f`, CPUs `4-7` E-cores `0xf0`).
 
@@ -82,25 +86,10 @@ lunarctl <inspect|show|dry-run|verify|activate|monitor> [OPTIONS]
 - `--telemetry-interval-sec <sec>` (default `5`; `0` disables in `activate`)
 - `--pin-dir <path>`
 
-Example:
+Only run the bounded activation test after verification succeeds on a compatible host with no other active sched_ext scheduler. The verifier command alone does not attach the scheduler.
 
 ```sh
 sudo target/release/lunarctl verify build/scx_lunar.bpf.o
 sudo target/release/lunarctl activate build/scx_lunar.bpf.o \
-  --mode gaming --compact-idle --gpu-power-shift --hotplug-recovery --telemetry-interval-sec 5
+  --mode gaming --duration-sec 30 --telemetry-interval-sec 5
 ```
-
-## Observed `Xess` Verification Highlights
-
-Observed on the target Lunar Lake (`Xess`, 4P + 4LPE) system with `scx_lunar` v3.0 active:
-
-- **Scaling throughput & cluster saturation**:
-  - `N=4`: `1128.4M`, P `81-84%`, E `22-32%`
-  - `N=6`: `1509.1M`, P `95-96%`, E `62-66%`
-  - `N=8`: `1810.1M`, P `100%`, E `99-100%`
-  - `N=12`: `1800.2M`, all cores `100%`
-- **Idle behavior & telemetry**:
-  - Queue wait quantiles: `wait_us=50/50/50`
-  - Preemption kicks: `preempt=0-1`
-  - Cross-cluster transitions: `cross_per_1k=6.15-8.09`
-  - Power-shift & GPU telemetry: stable `COMPACT_IDLE` (`active_p=0x03 flags=0x05`) and Intel `xe` GPU busy reporting
